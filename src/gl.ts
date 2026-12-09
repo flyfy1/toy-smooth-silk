@@ -256,14 +256,23 @@ export class Renderer {
     readonly canvas: HTMLCanvasElement,
     gl: WebGLRenderingContext,
     private geo: ClothGeo,
+    /** the caller runs buildSteps() itself, a few per task */
+    defer = false,
   ) {
     this.gl = gl
-    this.build()
+    if (!defer) this.build()
   }
 
   /** (re)build everything: programs, buffers, textures. Called again after a lost context. */
   build() {
+    for (const s of this.buildSteps()) s()
+  }
+
+  /** build() in pieces (programs and buffers, then the textures one or two at a time), for a boot in slices */
+  buildSteps(): (() => void)[] {
     const gl = this.gl
+    const steps: (() => void)[] = []
+    steps.push(() => {
     this.outside = {}
     this.sillTex = {}
     this.catTex = {}
@@ -320,17 +329,23 @@ export class Renderer {
     this.bufs.full = this.buffer(new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
     this.bufs.motes = this.buffer(new Float32Array(40 * 4), gl.DYNAMIC_DRAW)
     this.bufs.quad = gl.createBuffer()!
+    })
     // textures
-    this.tex.pat = this.texRaw(patternPixels(), 512, 512, true, true)
-    this.tex.mask = this.texRaw(this.maskPx(this.maskKey), 256, 256, false, false)
-    this.tex.neigh = this.texRaw(new Uint8Array([0, 0, 0, 0]), 1, 1, false, false)
-    this.neighK = -1
-    this.tex.wall = this.texCanvas(paintWall(), true)
-    this.tex.wallSide = this.texCanvas(paintWall(true), true)
-    this.tex.floor = this.texCanvas(paintFloor(), true)
-    this.tex.chime = this.texCanvas(paintChime(), false)
-    this.tex.brass = this.texCanvas(paintBrass(), false)
-    this.tex.white = this.texRaw(new Uint8Array([255, 255, 255, 255]), 1, 1, false, false)
+    steps.push(() => (this.tex.pat = this.texRaw(patternPixels(), 512, 512, true, true)))
+    steps.push(() => {
+      this.tex.mask = this.texRaw(this.maskPx(this.maskKey), 256, 256, false, false)
+      this.tex.neigh = this.texRaw(new Uint8Array([0, 0, 0, 0]), 1, 1, false, false)
+      this.neighK = -1
+    })
+    steps.push(() => (this.tex.wall = this.texCanvas(paintWall(), true)))
+    steps.push(() => (this.tex.wallSide = this.texCanvas(paintWall(true), true)))
+    steps.push(() => (this.tex.floor = this.texCanvas(paintFloor(), true)))
+    steps.push(() => {
+      this.tex.chime = this.texCanvas(paintChime(), false)
+      this.tex.brass = this.texCanvas(paintBrass(), false)
+      this.tex.white = this.texRaw(new Uint8Array([255, 255, 255, 255]), 1, 1, false, false)
+    })
+    steps.push(() => {
     // static world quads (x0, z0, x1, z1 on a plane)
     const wq = (name: string, tex: string, pts: number[]) => {
       this.quads[name] = { buf: this.buffer(new Float32Array(pts), gl.STATIC_DRAW), tex }
@@ -351,6 +366,8 @@ export class Renderer {
     wq('rail', 'white', vquad(RAIL.x0, RAIL.x1, RAIL.y + 0.012, RAIL.z - 0.011, RAIL.z + 0.011))
     this.fb = []
     this.fbW = 0
+    })
+    return steps
   }
 
   private buffer(data: Float32Array, usage: number) {

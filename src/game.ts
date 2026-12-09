@@ -103,6 +103,38 @@ function makeNoise(seed: number) {
   }
 }
 
+/** runs the steps in order, yielding to the browser whenever about 8 ms have passed, then done() */
+function sliced(steps: (() => void)[], stop: () => boolean, done: () => void) {
+  const ch = new MessageChannel()
+  let i = 0
+  const go = () => {
+    if (stop()) return
+    const end = performance.now() + 8
+    while (i < steps.length) {
+      steps[i++]()
+      if (performance.now() > end) break
+    }
+    if (i < steps.length) ch.port2.postMessage(0)
+    else done()
+  }
+  ch.port1.onmessage = go
+  go()
+}
+
+/** a software rasteriser (SwiftShader, llvmpipe, WARP): no GPU, every pixel costs main-thread time */
+function softGL(): boolean {
+  try {
+    const g = document.createElement('canvas').getContext('webgl')
+    if (!g) return false
+    const e = g.getExtension('WEBGL_debug_renderer_info')
+    const s = e ? String(g.getParameter(e.UNMASKED_RENDERER_WEBGL)) : ''
+    g.getExtension('WEBGL_lose_context')?.loseContext()
+    return /swiftshader|llvmpipe|softpipe|software|basic render/i.test(s)
+  } catch {
+    return false
+  }
+}
+
 export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
   const q = new URLSearchParams(location.search)
   const shot = (q.get('shot') || '') as Shot | ''
@@ -122,7 +154,10 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
   if (q.get('pal') && q.get('pal')! in PALETTES) palId = q.get('pal') as PalId
   const pal = (): Palette => PALETTES[palId]
 
-  const gl = canvas.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: false, premultipliedAlpha: true }) as WebGLRenderingContext | null
+  // no GPU (a software rasteriser draws on the main thread): 1 px per css px, no MSAA, the cheap shadow, and the
+  // room holds still between touches. ?lite=1 / ?lite=0 force it
+  const lite = q.has('lite') ? q.get('lite') !== '0' : !shot && softGL()
+  const gl = canvas.getContext('webgl', { antialias: !lite, alpha: false, preserveDrawingBuffer: false, premultipliedAlpha: true }) as WebGLRenderingContext | null
   if (!gl) {
     cb.onNoGL()
     return { dispose: () => {}, sec: () => 0 }
@@ -526,9 +561,15 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
   }
 
   // ---------- render state ----------
-  const r = new Renderer(canvas, gl, geo)
+  // live, the textures are made a few per task before the first frame (see the boot below)
+  const r = new Renderer(canvas, gl, geo, !shot)
+  if (lite) r.shadowDiv = 8
   let view = makeView(innerWidth, innerHeight)
-  let dpr = Math.min(devicePixelRatio || 1, 2)
+  /** the most device pixels per css pixel this device keeps up with (the frame-time ladder lowers it) */
+  let dprCap = lite ? 1 : 2
+  let dpr = Math.min(devicePixelRatio || 1, dprCap)
+  /** a frame must be drawn even while the room holds still (the canvas was resized or restored) */
+  let needDraw = true
   const resize = () => {
     view = makeView(innerWidth, innerHeight)
     // the og image: the window at the right, the title at the left
@@ -537,16 +578,18 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
       view.cx = innerWidth * 0.68
       view.cy = innerHeight * 0.1 + (view.f * (RAIL.z - CAM[2])) / (CAM[1] - RAIL.y)
     }
-    dpr = Math.min(devicePixelRatio || 1, 2)
+    dpr = Math.min(devicePixelRatio || 1, dprCap)
     canvas.style.width = innerWidth + 'px'
     canvas.style.height = innerHeight + 'px'
     r.resize(innerWidth, innerHeight, dpr, view)
+    needDraw = true
   }
   resize()
   addEventListener('resize', resize)
   canvas.addEventListener('webglcontextlost', (e) => e.preventDefault())
   canvas.addEventListener('webglcontextrestored', () => {
     r.build()
+    if (lite || harness.degrade >= 2) r.shadowDiv = 8
     resize()
   })
 
@@ -999,6 +1042,12 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
 
   let raf = 0
   let disposed = false
+  /** the last touch (ms); with no GPU the room starts out holding still */
+  let lastInput = lite ? -1e9 : performance.now()
+  /** how long after a touch the room keeps moving: always on a device that keeps up; 3 s with no GPU or at the
+   * ladder's last step (about the swing back after a release); 4 s under reduced motion */
+  const holdAfter = () => (lite || harness.degrade >= 3 ? 3000 : reduced ? 4000 : Infinity)
+  let onShow = () => {}
   if (shot) {
     // deterministic: fixed steps, then hold the frame
     const DT = 1 / 60
@@ -1080,17 +1129,28 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
     })
   } else {
     // live: real time, the render loop drops to 30 fps with no pointer down
-    run3s()
     let last = performance.now()
     let odd = false
-    let frames = 0,
-      acc = 0,
-      slow = 0
+    // the frame-time ladder: the gap between drawn frames, against 25 ms with a finger down and 50 ms without
+    // (the idle loop draws every other frame). Two windows in a row with most frames late take one step down:
+    // 1) at most 1.5 device px per css px, 2) 1 px and the cheap shadow, 3) the room holds still between touches
+    let lastDraw = 0,
+      measureFrom = performance.now() + 1000,
+      late = 0,
+      seen = 0,
+      lateWins = 0
     const frame = (now: number) => {
       if (disposed) return
       raf = requestAnimationFrame(frame)
       odd = !odd
       if (!hand.on && odd) return
+      // holding still: nothing simulated or drawn until a touch (the canvas keeps the last frame)
+      if (!hand.on && !needDraw && now - lastInput > holdAfter()) {
+        last = now
+        lastDraw = 0
+        return
+      }
+      needDraw = false
       const dt = Math.min(1 / 30, (now - last) / 1000)
       last = now
       const t0 = performance.now()
@@ -1102,29 +1162,44 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
         harness.inputToDrawMs = performance.now() - pendingInput
         pendingInput = 0
       }
-      acc += dt * 1000
-      if (++frames === 30) {
-        if (acc / 30 > 20 && hand.on) slow++
-        else slow = 0
-        if (slow >= 2 && harness.degrade < 2) {
-          harness.degrade++
-          if (harness.degrade === 1) {
-            dpr = Math.min(dpr, 1.5)
-            r.resize(innerWidth, innerHeight, dpr, view)
-          } else r.shadowDiv = 8
-          slow = 0
+      if (lastDraw && now > measureFrom && harness.degrade < 3) {
+        if (now - lastDraw > (hand.on ? 25 : 50)) late++
+        if (++seen === 10) {
+          lateWins = late >= 6 ? lateWins + 1 : 0
+          late = seen = 0
+          if (lateWins >= 2) {
+            lateWins = 0
+            harness.degrade++
+            if (harness.degrade === 1) dprCap = 1.5
+            else if (harness.degrade === 2) {
+              dprCap = 1
+              r.shadowDiv = 8
+            }
+            if (harness.degrade < 3) resize()
+          }
         }
-        frames = 0
-        acc = 0
       }
+      lastDraw = now
     }
-    raf = requestAnimationFrame(frame)
-    harness.ready = true
-  }
-  function run3s() {
-    gust.next = t + 6 + rnd() * 8
-    for (let i = 0; i < 180; i++) step(1 / 60)
-    L.ringPrev = ringCol.map((c) => cloth.x[c * 3])
+    onShow = () => {
+      lastDraw = 0
+      late = seen = 0
+      measureFrom = performance.now() + 1000
+      needDraw = true
+    }
+    // the boot: textures, then 3 s of settling, in slices of about 8 ms (a slow phone stays responsive); the
+    // canvas shows from the first frame on
+    canvas.style.visibility = 'hidden'
+    const steps = [...r.buildSteps(), () => (gust.next = t + 6 + rnd() * 8)]
+    for (let i = 0; i < 180; i++) steps.push(() => step(1 / 60))
+    steps.push(() => (L.ringPrev = ringCol.map((c) => cloth.x[c * 3])))
+    sliced(steps, () => disposed, () => {
+      canvas.style.visibility = ''
+      last = performance.now()
+      measureFrom = last + 1000
+      raf = requestAnimationFrame(frame)
+      harness.ready = true
+    })
   }
 
   // ---------- input: grab and drag; a tap beside the curtain is a puff; a tap on the cat's shadow, a poke ----------
@@ -1134,6 +1209,7 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
   let first = true
   let down: { id: number; sx: number; sy: number; d: number; t: number; i: number; moved: boolean } | null = null
   const onDown = (e: PointerEvent) => {
+    lastInput = performance.now()
     if (!q.has('mute')) audio.unlock()
     if (first) {
       first = false
@@ -1180,6 +1256,7 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
   }
   const onMove = (e: PointerEvent) => {
     if (!down || e.pointerId !== down.id) return
+    lastInput = performance.now()
     const k = down.d / view.f
     if (Math.hypot(e.clientX - down.sx, e.clientY - down.sy) > 8) down.moved = true
     const ox = hand.tx,
@@ -1194,6 +1271,7 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
     if (!down || e.pointerId !== down.id) return
     const dn = down
     down = null
+    lastInput = performance.now()
     L.pointerUpAt = t
     const pulled = Math.hypot(hand.tx - hand.rx, hand.tz - hand.rz)
     const speed = performance.now() - lastMove < 80 ? handVel : 0
@@ -1213,6 +1291,7 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
   }
   const onVis = () => {
     audio.suspend(document.hidden)
+    if (!document.hidden) onShow()
     if (document.hidden && L.drags + L.puffs > 0) track('session_silk', { sec: secNow(), opens: L.opens, drags: L.drags, puffs: L.puffs, pokes: L.pokes })
   }
   document.addEventListener('visibilitychange', onVis)
@@ -1229,6 +1308,7 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
         import('./sock').then((m) => {
           extras.sock = m.drawSock
           r.dropOutside()
+          needDraw = true
         }, () => {})
       } else if (!reduced)
         setTimeout(() => {
@@ -1237,6 +1317,7 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
           puff.x = CAM[0] + ((innerWidth * 0.5 - view.cx) * d) / view.f
           puff.z = CAM[2] - ((innerHeight * 0.5 - view.cy) * d) / view.f
           puff.until = t + 0.15
+          lastInput = performance.now()
           audio.puff()
         }, 1400)
     },
