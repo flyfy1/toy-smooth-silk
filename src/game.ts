@@ -1045,8 +1045,8 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
   /** the last touch (ms); with no GPU the room starts out holding still */
   let lastInput = lite ? -1e9 : performance.now()
   /** how long after a touch the room keeps moving: always on a device that keeps up; 3 s with no GPU or at the
-   * ladder's last step (about the swing back after a release); 4 s under reduced motion */
-  const holdAfter = () => (lite || harness.degrade >= 3 ? 3000 : reduced ? 4000 : Infinity)
+   * ladder's last step (about the swing back after a release) */
+  const holdAfter = () => (lite || harness.degrade >= 3 ? 3000 : Infinity)
   let onShow = () => {}
   if (shot) {
     // deterministic: fixed steps, then hold the frame
@@ -1132,22 +1132,37 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
     let last = performance.now()
     let odd = false
     // the frame-time ladder: the gap between drawn frames, against 25 ms with a finger down and 50 ms without
-    // (the idle loop draws every other frame). Two windows in a row with most frames late take one step down:
-    // 1) at most 1.5 device px per css px, 2) 1 px and the cheap shadow, 3) the room holds still between touches
+    // (the idle loop draws every other frame), or 1.6x the browser's own frame cadence if that is slower (a
+    // phone in power saving runs rAF at 30 Hz). Two windows of 30 frames in a row with most frames late take
+    // one step down: 1) at most 1.5 device px per css px, 2) 1 px and the cheap shadow; and only below 10 fps
+    // after that, 3) the room holds still between touches
     let lastDraw = 0,
+      lastTick = 0,
+      cadence = 1e9,
       measureFrom = performance.now() + 1000,
       late = 0,
       seen = 0,
       lateWins = 0
+    const lateAfter = () => {
+      const cad = cadence < 1e9 ? cadence : 1000 / 60
+      const per = hand.on ? cad : 2 * cad
+      return harness.degrade >= 2 ? Math.max(100, 3 * per) : Math.max(hand.on ? 25 : 50, 1.6 * per)
+    }
     const frame = (now: number) => {
       if (disposed) return
       raf = requestAnimationFrame(frame)
+      if (lastTick && now - lastTick > 4) cadence = Math.min(cadence, now - lastTick)
+      lastTick = now
       odd = !odd
       if (!hand.on && odd) return
-      // holding still: nothing simulated or drawn until a touch (the canvas keeps the last frame)
-      if (!hand.on && !needDraw && now - lastInput > holdAfter()) {
+      // holding still (no GPU, or the ladder's last step) between touches and events: time and the room's life go
+      // on, but the curtain is not simulated or drawn (the canvas keeps the last frame)
+      if (!hand.on && !needDraw && now - lastInput > holdAfter() && !L.ev && L.rainUntil < 0 && rainK === 0) {
+        const dt = Math.min(1 / 30, (now - last) / 1000)
         last = now
         lastDraw = 0
+        t += dt
+        life(dt)
         return
       }
       needDraw = false
@@ -1163,9 +1178,9 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
         pendingInput = 0
       }
       if (lastDraw && now > measureFrom && harness.degrade < 3) {
-        if (now - lastDraw > (hand.on ? 25 : 50)) late++
-        if (++seen === 10) {
-          lateWins = late >= 6 ? lateWins + 1 : 0
+        if (now - lastDraw > lateAfter()) late++
+        if (++seen === 30) {
+          lateWins = late >= 18 ? lateWins + 1 : 0
           late = seen = 0
           if (lateWins >= 2) {
             lateWins = 0
@@ -1182,7 +1197,8 @@ export function startGame(canvas: HTMLCanvasElement, cb: Callbacks): GameApi {
       lastDraw = now
     }
     onShow = () => {
-      lastDraw = 0
+      lastDraw = lastTick = 0
+      cadence = 1e9
       late = seen = 0
       measureFrom = performance.now() + 1000
       needDraw = true
